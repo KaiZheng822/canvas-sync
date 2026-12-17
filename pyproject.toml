@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "canvas-sync"
+version = "1.0.0"
+description = "Keep a local, searchable copy of your Canvas LMS courses, with on-demand file downloads."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.8"
+dependencies = ["keyring>=23"]
+classifiers = [
+  "Operating System :: MacOS",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+]
+
+[project.scripts]
+canvas-sync = "canvas_sync:main"
+
+[tool.setuptools]
+py-modules = ["canvas_sync"]
