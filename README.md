@@ -1,6 +1,6 @@
 # canvas-sync
 
-Keep a local, searchable copy of your **Canvas LMS** courses: syllabus, pages, assignments (with due dates in your time zone), announcements, external links, plus a catalog of every course file you can download on demand.
+Keep a local, searchable copy of your **Canvas LMS** courses: syllabus, pages, assignments (with due dates in your time zone and your submission status), quizzes, discussions, announcements, module outlines, external links, your released grades, plus a catalog of every course file you can download on demand.
 
 Works with any Canvas school. For example, U of T's Quercus is `https://q.utoronto.ca`. It runs on **macOS, Windows and Linux**, needs Python 3.8+ and nothing else (`keyring` is optional but recommended), and only reads from Canvas. It never submits or changes anything.
 
@@ -61,6 +61,10 @@ cat ~/Canvas/status.txt
 # OK: 31415926 Midterm 2024 Solutions.pdf
 ```
 
+Two words also work in `request.txt`: `grades` refreshes just `grades.txt` (quick), and `sync` runs a full sync.
+
+`grades.txt` only lists marks Canvas shows as graded and released to you. Marks kept only in Gradescope, Crowdmark or similar appear once the instructor posts them to Canvas.
+
 ## Folder layout
 
 ```
@@ -69,11 +73,16 @@ cat ~/Canvas/status.txt
 ├── catalog.json           same, for scripts
 ├── request.txt            you/agent write file numbers here (deleted after fetch)
 ├── status.txt             result of the last fetch: OK / FAILED per file
+├── grades.txt             your released marks, grading weights, current course scores
+├── upcoming.txt           what is due soon, across all courses
 └── <COURSE CODE>/
     ├── Syllabus (id).html
     ├── external links.txt  module | title | URL
-    ├── pages/              module pages as HTML
-    ├── assignments/        each starts with "Due: <local time> (UTC: …)"
+    ├── modules.txt         module outline: every item in order
+    ├── pages/              every wiki page as HTML
+    ├── assignments/        "Due: <local time> (UTC: …)", points, your submission + comments
+    ├── quizzes/            due date, points, time limit, attempts
+    ├── discussions/
     ├── announcements/
     └── files/              downloaded files, named "<name> (<file number>).<ext>"
 ```
@@ -81,6 +90,7 @@ cat ~/Canvas/status.txt
 ## Security notes
 
 - Read-only: only `GET` requests.
+- `grades.txt` holds your personal marks. Keep the sync folder private and out of any public repo or shared drive.
 - The token is sent **only** to your Canvas host and is never forwarded on redirects (downloads redirect to a storage server).
 - `fetch` only accepts numbers that are in your own catalog, so a stray `request.txt` can't make it download arbitrary URLs.
 - Prefer the credential store over the `CANVAS_TOKEN` env var; env vars leak into shell history and child processes more easily.

@@ -7,11 +7,15 @@ It never writes to Canvas; it only reads.
 Commands
   setup      ask for your Canvas address and access token, then run a first sync
   sync       refresh the file catalog plus all text pages (default command)
-  fetch      download the file numbers written in request.txt
+  fetch      download the file numbers written in request.txt; a line "grades"
+             refreshes grades.txt, a line "sync" runs a full sync
   watch      keep running and fetch whenever request.txt appears
   token      replace a missing or expired access token
   install    run `sync` daily and `fetch` on request, using the OS scheduler
   uninstall  remove the scheduled tasks
+
+Besides course text, `sync` writes grades.txt (your released marks, grading
+weights and current scores) and upcoming.txt (what is due soon).
 
 Files are big, so `sync` only *lists* them in catalog.txt. To download one,
 write its file number into request.txt (by hand, or let an AI agent do it)
@@ -34,7 +38,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 APP = "canvas-sync"
 SYSTEM = platform.system()  # "Darwin", "Linux" or "Windows"
 
@@ -75,6 +79,8 @@ OUT = Path(CFG["out"]).expanduser()
 TOKEN = ""
 NEW = []        # items that did not exist before this run
 CATALOG = {}    # file id -> where it belongs
+GRADES = []     # lines for grades.txt
+WEIGHTS = []    # assignment group weights
 
 
 # --------------------------------------------------------------------------- token
@@ -235,7 +241,7 @@ def sync_course(c):
     cid = c["id"]
     root = OUT / safe(c.get("course_code") or c.get("name"))
     print("\n==", c.get("name"))
-    files, linked, links = {}, set(), []
+    files, linked, links, seen_pages = {}, set(), [], set()
 
     def scan(body):
         linked.update(re.findall(r"/files/(\d+)", body or ""))
@@ -243,29 +249,70 @@ def sync_course(c):
     for f in api(f"/courses/{cid}/files?per_page=100") or []:
         files[str(f["id"])] = f
 
-    for m in api(f"/courses/{cid}/modules?per_page=100") or []:
-        for it in api(f"/courses/{cid}/modules/{m['id']}/items?per_page=100") or []:
+    modules = api(f"/courses/{cid}/modules?per_page=100") or []
+    for m in modules:
+        m["_items"] = api(f"/courses/{cid}/modules/{m['id']}/items?per_page=100") or []
+        for it in m["_items"]:
             kind = it.get("type")
             if kind == "File":
                 linked.add(str(it["content_id"]))
             elif kind == "Page":
                 p = api(f"/courses/{cid}/pages/{urllib.parse.quote(it['page_url'])}")
                 if p:
+                    seen_pages.add(it["page_url"])
                     save_html(root / "pages", p["title"], p.get("body"), it["id"])
                     scan(p.get("body"))
             elif kind in ("ExternalUrl", "ExternalTool"):
                 href = it.get("external_url") or it.get("html_url") or ""
                 links.append(f"{m['name']} | {it['title']} | {href}")
 
-    for a in api(f"/courses/{cid}/assignments?per_page=100") or []:
+    for a in api(f"/courses/{cid}/assignments?per_page=100&include[]=submission"
+                 f"&include[]=submission_comments") or []:
+        add_grade(root.name, a)
         due = a.get("due_at")
-        body = f"<p>Due: {local_time(due)} (UTC: {due or 'none'})</p>{a.get('description') or ''}"
+        body = (f"<p>Due: {local_time(due)} (UTC: {due or 'none'})</p>"
+                f"<p>Points possible: {a.get('points_possible')}</p>"
+                f"{submission_html(a.get('submission'))}{a.get('description') or ''}")
         save_html(root / "assignments", a["name"], body, a["id"])
         scan(body)
 
     for n in api(f"/courses/{cid}/discussion_topics?only_announcements=true&per_page=100") or []:
         save_html(root / "announcements", n["title"], n.get("message"), n["id"])
         scan(n.get("message"))
+
+    # every wiki page, not only those linked from modules
+    for p in api(f"/courses/{cid}/pages?per_page=100") or []:
+        if p.get("url") in seen_pages:
+            continue  # already saved from the modules
+        full = api(f"/courses/{cid}/pages/{urllib.parse.quote(p['url'])}")
+        if full:
+            save_html(root / "pages", full["title"], full.get("body"),
+                      full.get("page_id") or p.get("page_id"))
+            scan(full.get("body"))
+
+    for q in api(f"/courses/{cid}/quizzes?per_page=100") or []:
+        due = q.get("due_at")
+        body = (f"<p>Due: {local_time(due)} (UTC: {due or 'none'})</p>"
+                f"<p>Points possible: {q.get('points_possible')} | "
+                f"Time limit: {q.get('time_limit') or 'none'} min | "
+                f"Attempts: {q.get('allowed_attempts')}</p>{q.get('description') or ''}")
+        save_html(root / "quizzes", q["title"], body, q["id"])
+        scan(q.get("description"))
+
+    for d in api(f"/courses/{cid}/discussion_topics?per_page=100") or []:
+        save_html(root / "discussions", d["title"], d.get("message"), d["id"])
+        scan(d.get("message"))
+
+    outline = []
+    for m in modules:
+        outline.append(f"# {m['name']}")
+        outline += [f"  - [{it.get('type')}] {it.get('title')}" for it in m["_items"]]
+    if outline:
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "modules.txt").write_text("\n".join(outline) + "\n", encoding="utf-8")
+
+    for g in api(f"/courses/{cid}/assignment_groups?per_page=100") or []:
+        WEIGHTS.append(f"{root.name} | {g['name']} | {g.get('group_weight')}")
 
     front = api(f"/courses/{cid}?include[]=syllabus_body")
     if front and front.get("syllabus_body"):
@@ -288,6 +335,68 @@ def sync_course(c):
     if links:
         root.mkdir(parents=True, exist_ok=True)
         (root / "external links.txt").write_text("\n".join(links) + "\n", encoding="utf-8")
+
+
+def submission_html(s):
+    """Your submission state, score and comments, as a line on the assignment page."""
+    if not s:
+        return ""
+    parts = [f"state: {s.get('workflow_state')}"]
+    for k in ("submitted_at", "late", "missing", "excused", "score", "grade"):
+        if s.get(k) not in (None, False):
+            parts.append(f"{k}: {s.get(k)}")
+    out = "<p>Your submission: " + html.escape(" | ".join(map(str, parts))) + "</p>"
+    for c in s.get("submission_comments") or []:
+        out += (f"<p>Comment ({html.escape(c.get('author_name') or '')}): "
+                f"{html.escape(c.get('comment') or '')}</p>")
+    return out
+
+
+def add_grade(course_name, a):
+    """Keep a mark only if it is graded and released to you."""
+    s = a.get("submission") or {}
+    if s.get("score") is None or s.get("workflow_state") != "graded" or s.get("excused"):
+        return
+    GRADES.append(f"{course_name} | {a['name']} | {s['score']} | {a.get('points_possible')} | "
+                  f"{(s.get('graded_at') or '')[:10]}")
+
+
+def write_grades(courses):
+    lines = ["course | item | score | out of | graded on"] + sorted(GRADES)
+    if WEIGHTS:
+        lines += ["", "course | assignment group | weight (%) on Canvas"] + WEIGHTS
+    lines += ["", "course | current overall score (%) as Canvas shows it"]
+    for c in courses or []:
+        for e in c.get("enrollments") or []:
+            if e.get("computed_current_score") is not None:
+                lines.append(f"{safe(c.get('course_code') or c.get('name'))} | "
+                             f"{e['computed_current_score']}")
+    OUT.mkdir(parents=True, exist_ok=True)
+    (OUT / "grades.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def refresh_grades():
+    """Grades only: much lighter than a full sync."""
+    courses = api("/courses?enrollment_state=active&include[]=total_scores&per_page=100")
+    if courses is None:
+        return False
+    for c in courses:
+        if c.get("name"):
+            name = safe(c.get("course_code") or c.get("name"))
+            for a in api(f"/courses/{c['id']}/assignments?per_page=100&include[]=submission") or []:
+                add_grade(name, a)
+            for g in api(f"/courses/{c['id']}/assignment_groups?per_page=100") or []:
+                WEIGHTS.append(f"{name} | {g['name']} | {g.get('group_weight')}")
+    write_grades(courses)
+    return True
+
+
+def write_upcoming():
+    lines = ["when (UTC) | course | title"]
+    for ev in api("/users/self/upcoming_events") or []:
+        when = ev.get("start_at") or (ev.get("assignment") or {}).get("due_at") or ""
+        lines.append(f"{when} | {ev.get('context_name') or ''} | {ev.get('title')}")
+    (OUT / "upcoming.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def write_catalog():
@@ -324,13 +433,15 @@ def notify(message):
 
 def cmd_sync(args):
     ensure_token(sys.stdin.isatty())
-    courses = api("/courses?enrollment_state=active&per_page=100")
+    courses = api("/courses?enrollment_state=active&include[]=total_scores&per_page=100")
     if courses is None:
         sys.exit("Could not get your course list.")
     for c in courses:
         if c.get("name"):
             sync_course(c)
     write_catalog()
+    write_grades(courses)
+    write_upcoming()
     print(f"\nDone. {len(CATALOG)} files listed, {len(NEW)} new item(s). See {OUT}")
     if NEW and not sys.stdin.isatty():
         notify(f"{len(NEW)} new item(s) on Canvas.")
@@ -342,7 +453,9 @@ def cmd_fetch(args=None):
     request = OUT / "request.txt"
     if not request.exists():
         return
-    wanted = re.findall(r"\d+", request.read_text(encoding="utf-8"))
+    text = request.read_text(encoding="utf-8")
+    words = {w.lower() for w in re.findall(r"[A-Za-z]+", text)}
+    wanted = re.findall(r"\d+", text)
     request.unlink()
     try:
         catalog = json.loads((OUT / "catalog.json").read_text(encoding="utf-8"))
@@ -360,6 +473,14 @@ def cmd_fetch(args=None):
             ok = bool(f) and download(f, OUT / safe(entry["course"]) / "files")
             name = entry["name"] if entry else "(not in catalog)"
             status.append(f"{'OK' if ok else 'FAILED'}: {fid} {name}")
+        if "sync" in words:
+            try:
+                cmd_sync(None)
+                status.append("OK: full sync")
+            except SystemExit as e:
+                status.append(f"FAILED: full sync ({e})")
+        elif "grades" in words:
+            status.append("OK: grades" if refresh_grades() else "FAILED: grades")
     (OUT / "status.txt").write_text("\n".join(status) + "\n", encoding="utf-8")
     print("\n".join(status))
 
